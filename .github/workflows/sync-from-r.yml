@@ -1,0 +1,221 @@
+# Keeps this Python translation in sync with r-example-repo.
+#
+# Flow:
+#   R push to main (code paths only) -> repository_dispatch "r-source-changed"
+#   -> compute the R code diff -> (skip if empty) -> Claude decides whether
+#   Python needs to change -> if yes, Claude ports the change and writes tests
+#   (reference values computed with real R) -> pytest -> PR on a new branch.
+#   A human reviews and merges. Nothing is ever pushed to main.
+#
+# Manual run: Actions tab -> "Sync from R" -> Run workflow.
+#   Leave "before" blank to translate the whole R code base (first run).
+
+name: Sync from R
+
+on:
+  repository_dispatch:
+    types: [r-source-changed]
+  workflow_dispatch:
+    inputs:
+      before:
+        description: "R commit before the change (blank = full translation)"
+        required: false
+        default: ""
+      after:
+        description: "R commit or branch to sync to"
+        required: false
+        default: "main"
+
+# One sync at a time, in order; never cancel a half-finished sync.
+concurrency:
+  group: sync-from-r
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+env:
+  R_REPO: RtoPythonTranslationTest/r-example-repo
+  R_DIR: _r_source        # R checkout, inside the workspace but git-ignored
+  SYNC_DIR: _sync         # Claude's hand-off files, git-ignored
+  BEFORE: ${{ github.event.client_payload.before || inputs.before }}
+  AFTER: ${{ github.event.client_payload.after || inputs.after || 'main' }}
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out Python repo
+        uses: actions/checkout@v6
+
+      - name: Check out R repo
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ env.R_REPO }}
+          path: ${{ env.R_DIR }}
+          ref: ${{ env.AFTER }}
+          fetch-depth: 0
+
+      - name: Keep helper folders out of the PR
+        run: |
+          mkdir -p "$SYNC_DIR"
+          printf '%s\n' "$R_DIR/" "$SYNC_DIR/" "__pycache__/" ".pytest_cache/" >> .git/info/exclude
+
+      # Second usage saver: if the R diff has no code changes, stop before Claude.
+      - name: Collect R code changes
+        id: diff
+        run: |
+          cd "$R_DIR"
+          AFTER_SHA=$(git rev-parse HEAD)
+          CODE_PATHS="R src DESCRIPTION NAMESPACE"
+          if [ -n "$BEFORE" ] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+            MODE=diff
+            git diff --name-only "$BEFORE" "$AFTER_SHA" -- $CODE_PATHS > "../$SYNC_DIR/r-changed-files.txt"
+            git diff "$BEFORE" "$AFTER_SHA" -- $CODE_PATHS > "../$SYNC_DIR/r-code.diff"
+            git log --format='%h %an: %s' "$BEFORE..$AFTER_SHA" > "../$SYNC_DIR/r-commits.txt"
+          else
+            # No usable "before" (manual full run, or first push): translate everything.
+            MODE=full
+            git ls-files -- $CODE_PATHS > "../$SYNC_DIR/r-changed-files.txt"
+            : > "../$SYNC_DIR/r-code.diff"
+            git log -1 --format='%h %an: %s' > "../$SYNC_DIR/r-commits.txt"
+          fi
+          {
+            echo "mode=$MODE"
+            echo "after_sha=$AFTER_SHA"
+            echo "short_sha=${AFTER_SHA:0:7}"
+            if [ -s "../$SYNC_DIR/r-changed-files.txt" ]; then echo "has_changes=true"; else echo "has_changes=false"; fi
+          } >> "$GITHUB_OUTPUT"
+          echo "Mode: $MODE"; echo "Changed R code files:"; cat "../$SYNC_DIR/r-changed-files.txt"
+
+      - name: Set up R
+        if: steps.diff.outputs.has_changes == 'true'
+        uses: r-lib/actions/setup-r@v2
+        with:
+          use-public-rspm: true
+
+      - name: Install R package dependencies
+        if: steps.diff.outputs.has_changes == 'true' && hashFiles('_r_source/DESCRIPTION') != ''
+        uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          working-directory: ${{ env.R_DIR }}
+
+      - name: Set up Python
+        if: steps.diff.outputs.has_changes == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        if: steps.diff.outputs.has_changes == 'true'
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f pyproject.toml ]; then pip install -e ".[test]" || pip install -e .; fi
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+          pip install pytest numpy
+
+      - name: Record baseline test results
+        if: steps.diff.outputs.has_changes == 'true'
+        run: |
+          python -m pytest -q > "$SYNC_DIR/baseline-tests.txt" 2>&1 || true
+          tail -n 20 "$SYNC_DIR/baseline-tests.txt"
+
+      - name: Claude ports the R change
+        if: steps.diff.outputs.has_changes == 'true'
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          claude_args: >-
+            --max-turns 150
+            --allowedTools "Read,Write,Edit,MultiEdit,Glob,Grep,Bash(Rscript:*),Bash(python:*),Bash(python3:*),Bash(pytest:*),Bash(pip install:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*),Bash(ls:*),Bash(cat:*)"
+          prompt: |
+            You maintain a faithful Python translation of an R code base.
+
+            - R source (read only, do not edit): `${{ env.R_DIR }}/` at commit ${{ steps.diff.outputs.after_sha }}
+            - Python translation (edit this): the repository root, excluding `${{ env.R_DIR }}/` and `${{ env.SYNC_DIR }}/`
+            - Sync mode: ${{ steps.diff.outputs.mode }}
+              - `diff`: only the R changes in `${{ env.SYNC_DIR }}/r-code.diff` need porting
+                (files listed in `${{ env.SYNC_DIR }}/r-changed-files.txt`, commits in `${{ env.SYNC_DIR }}/r-commits.txt`).
+              - `full`: translate every R function listed in `${{ env.SYNC_DIR }}/r-changed-files.txt` that is missing or stubbed in Python.
+            - Test results before your changes: `${{ env.SYNC_DIR }}/baseline-tests.txt`
+
+            Step 1 - decide. Read the diff (or file list) first. If nothing in it changes behaviour that the
+            Python package mirrors (for example only comments, roxygen docs, formatting, or R-only tooling),
+            write exactly `no-python-change` to `${{ env.SYNC_DIR }}/decision.txt`, write one or two sentences
+            explaining why to `${{ env.SYNC_DIR }}/pr-body.md`, and stop. Do not explore further.
+
+            Step 2 - port. Otherwise change the Python code so it reproduces the R behaviour:
+            - R is the reference. Match its results, argument defaults, input validation and error conditions,
+              while writing idiomatic Python (snake_case, NumPy where natural, Python exceptions such as
+              ValueError/TypeError for R `stop()`).
+            - Do not "fix" R behaviour silently. If you believe R has a bug, still match R and describe the
+              suspected bug in the PR body.
+            - Keep the existing file layout; add modules only when needed.
+
+            Step 3 - test.
+            - Add or update pytest tests under `tests/` covering the changed behaviour, including edge cases and errors.
+            - Numeric expectations must come from real R: run `Rscript -e '...'` (source files from
+              `${{ env.R_DIR }}/R/`), print values with full precision (e.g. `format(x, digits = 17)` or
+              `sprintf("%.17g", x)`), and hard-code them in the tests. Compare with `pytest.approx` or
+              `numpy.testing.assert_allclose` using tight tolerances (rtol=1e-12 for deterministic arithmetic);
+              justify any looser tolerance in a comment.
+            - Run `python -m pytest -q`. Fix your code until your new tests pass and no test that passed in the
+              baseline fails. Never delete, skip, or loosen existing tests to make them pass.
+
+            Step 4 - hand off. Do NOT run git commit, push, or create branches; a later workflow step opens the PR.
+            - Write exactly `changes` to `${{ env.SYNC_DIR }}/decision.txt`.
+            - Write a Markdown PR description to `${{ env.SYNC_DIR }}/pr-body.md` with sections:
+              Summary (which R change was ported), Python changes (files and what changed),
+              Tests (what was added, how reference values were produced, final pytest result),
+              Differences from R / suspected R bugs (or "None"), and Reviewer notes.
+
+      - name: Run tests after Claude
+        id: tests
+        if: steps.diff.outputs.has_changes == 'true'
+        run: |
+          set +e
+          python -m pytest -q > "$SYNC_DIR/final-tests.txt" 2>&1
+          code=$?
+          set -e
+          tail -n 30 "$SYNC_DIR/final-tests.txt"
+          # 0 = all passed, 5 = no tests collected; anything else is a failure.
+          if [ "$code" = "0" ] || [ "$code" = "5" ]; then echo "passed=true" >> "$GITHUB_OUTPUT"; else echo "passed=false" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Read Claude's decision
+        id: decision
+        if: steps.diff.outputs.has_changes == 'true'
+        run: |
+          decision=$(tr -d '[:space:]' < "$SYNC_DIR/decision.txt" 2>/dev/null || echo "missing")
+          echo "decision=${decision:-missing}" >> "$GITHUB_OUTPUT"
+          echo "Decision: ${decision:-missing}"
+          [ -f "$SYNC_DIR/pr-body.md" ] || echo "Claude did not write a PR description." > "$SYNC_DIR/pr-body.md"
+          {
+            echo
+            echo "---"
+            echo "Synced from \`${R_REPO}@${{ steps.diff.outputs.after_sha }}\` (mode: ${{ steps.diff.outputs.mode }})."
+            if [ "${{ steps.tests.outputs.passed }}" != "true" ]; then
+              echo
+              echo "> **Tests are failing.** This PR was opened as a draft. Last test output:"
+              echo
+              echo '```'
+              tail -n 30 "$SYNC_DIR/final-tests.txt"
+              echo '```'
+            fi
+          } >> "$SYNC_DIR/pr-body.md"
+          cat "$SYNC_DIR/pr-body.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Open pull request
+        if: steps.decision.outputs.decision == 'changes'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          branch: sync/r-${{ steps.diff.outputs.short_sha }}
+          base: main
+          commit-message: "Sync with R ${{ steps.diff.outputs.short_sha }}"
+          title: "Sync with R changes (${{ steps.diff.outputs.short_sha }})"
+          body-path: ${{ env.SYNC_DIR }}/pr-body.md
+          draft: ${{ steps.tests.outputs.passed != 'true' }}
+          labels: r-sync
+          delete-branch: true
